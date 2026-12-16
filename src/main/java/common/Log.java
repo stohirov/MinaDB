@@ -8,11 +8,12 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedInputStream;
 import java.util.zip.CheckedOutputStream;
 
-import static java.nio.file.StandardOpenOption.*;
+import static java.nio.file.StandardOpenOption.WRITE;
 
 public class Log {
     private static final byte DELETE_ACTION = 1;
@@ -24,77 +25,63 @@ public class Log {
         this.filePath = filePath;
     }
 
-    public Map<String, String> readFromFile() {
-        Map<String, String> res = new HashMap<>();
+    /**
+     * Method for reading all of the data from file for inMemory db
+     */
+    public Map<String, String> readAll() {
+        Map<String, String> map = new HashMap<>();
         CRC32 crc = new CRC32();
-        try (var fis = Files.newInputStream(Path.of(filePath));
-             CheckedInputStream cis = new CheckedInputStream(new BufferedInputStream(fis), crc);
-             DataInputStream in = new DataInputStream(cis)) {
-            long size = Files.size(Path.of(filePath));
-            int pos = 0;
-            long left = size - pos;
+        Path path = Path.of(filePath);
+        try (var fis = Files.newInputStream(path);
+            CheckedInputStream cis = new CheckedInputStream(new BufferedInputStream(fis), crc);
+            DataInputStream in = new DataInputStream(cis)) {
+            long size = Files.size(path);
+            long pos = 0;
 
             while (pos < size) {
+                long left = size - pos;
+
                 crc.reset();
-                if (left < 1) break;
+
+                if (left < 13) break;
+
                 byte action = in.readByte();
-                // check if file was touched or not
-                if (action != DELETE_ACTION && action != WRITE_ACTION) {
-                    throw new DbException("File is corrupted!");
-                }
+                checkAction(action);
 
-                left -= 1;
-
-                if (left < 4) break;
                 int keyLength = in.readInt();
-                left -= 4;
-
-                if (keyLength < 0) throw new DbException("Data is corrupted!");
-                if (keyLength > left) break;
-
-                byte[] keyData = new byte[keyLength];
-                in.readFully(keyData);
-                left -= keyLength;
-
-                if (action == DELETE_ACTION) {
-                    if (left < 4) break;
-                    int actual = (int) crc.getValue();
-                    int saved = in.readInt();
-                    if (actual != saved) throw new DbException("Data is corrupted!");
-                    left -= 4;
-
-                    res.remove(new String(keyData, StandardCharsets.UTF_8));
-                    pos += 1 + 4 + keyLength + 4;
-                    continue;
-                }
-
-                if (left < 4) break;
                 int valueLength = in.readInt();
-                left -= 4;
 
-                if (valueLength < 0) throw new DbException("Data is corrupted!");
-                if (valueLength > left) break;
+                int actualA = (int) crc.getValue();
+                int savedA = in.readInt();
+                if (actualA != savedA) throw new DbException("Data is corrupted!");
+                left -= 13;
+
+                crc.reset();
+
+                if ((long) keyLength + valueLength + 4 > left) break;
+                byte[] keyData = new byte[keyLength];
                 byte[] valueData = new byte[valueLength];
-                in.readFully(valueData);
-                left -= valueLength;
 
-                if (left < 4) break;
-                int actual = (int) crc.getValue();
-                int saved = in.readInt();
-                if (actual != saved) throw new DbException("Data is corrupted!");
-                left -= 4;
+                in.readFully(keyData);
+                in.readFully(valueData);
+
+                int actualB = (int) crc.getValue();
+                int savedB = in.readInt();
+                if (actualB != savedB) throw new DbException("Data is corrupted!");
 
                 String key = new String(keyData, StandardCharsets.UTF_8);
-                String value = new String(valueData, StandardCharsets.UTF_8);
+                if (action == WRITE_ACTION) {
+                    map.put(key, new String(valueData, StandardCharsets.UTF_8));
+                } else {
+                    map.remove(key);
+                }
 
-                res.put(key, value);
-
-                pos += 1 + 4 + valueLength + 4 + keyLength + 4; // action + length + data + length + data + checksum;
+                pos += 1 + 4 + 4 + 4 + keyLength + valueLength + 4;
             }
 
             if (pos < size) {
-                try (FileChannel ch = FileChannel.open(Path.of(filePath), WRITE)) {
-                    ch.truncate(pos);
+                try (FileChannel channel = FileChannel.open(path, WRITE)) {
+                    channel.truncate(pos);
                 }
             }
         } catch (NoSuchFileException ex) {
@@ -103,51 +90,84 @@ public class Log {
             throw new DbException("Can't read the db file!");
         }
 
-        return res;
+        return map;
     }
 
+    /**
+     * Just a public method for writing. calls internal private method
+     */
     public boolean writeToFile(String key, String value) {
-        // writing into file
-        CRC32 crc = new CRC32();
-        try (FileOutputStream fos = new FileOutputStream(filePath, true);
-             CheckedOutputStream cos = new CheckedOutputStream(new BufferedOutputStream(fos), crc);
-             DataOutputStream out = new DataOutputStream(cos)) {
-            byte[] keyData = key.getBytes(StandardCharsets.UTF_8);
-            byte[] valueData = value.getBytes(StandardCharsets.UTF_8);
-
-            out.writeByte(WRITE_ACTION);
-
-            out.writeInt(keyData.length);
-            out.write(keyData);
-
-            out.writeInt(valueData.length);
-            out.write(valueData);
-
-            out.writeInt((int) crc.getValue());
-            return true;
-        } catch (IOException ex) {
-            System.out.println("Something went wrong while saving the value in the file!");
-            return false;
-        }
+        if (Objects.isNull(key)) throw new UnsupportedOperationException("Please provide a key!");
+        if (Objects.isNull(value)) throw new UnsupportedOperationException("Please provide a value!");
+        return append(key, value, WRITE_ACTION);
     }
 
+    /**
+     * Just a public method for deleting something. uses the same method
+     * as write public method
+     */
     public boolean deleteFromFile(String key) {
+        if (Objects.isNull(key)) throw new UnsupportedOperationException("Please provide a key!");
+        return append(key, null, DELETE_ACTION);
+    }
+
+    /**
+     * Main writer for both writing and deleting actions.
+     * New format: [action][keyLength][valueLength][crc1] [keyData][valueData][crc2]
+     */
+    private boolean append(String key, String value, byte action) {
+        checkAction(action);
+        long before = -1;
         CRC32 crc = new CRC32();
         try (FileOutputStream fos = new FileOutputStream(filePath, true);
             CheckedOutputStream cos = new CheckedOutputStream(new BufferedOutputStream(fos), crc);
             DataOutputStream out = new DataOutputStream(cos)) {
+
+            before = fos.getChannel().size();
+
             byte[] keyData = key.getBytes(StandardCharsets.UTF_8);
+            byte[] valueData = action == DELETE_ACTION ? new byte[0] : value.getBytes(StandardCharsets.UTF_8);
 
-            out.writeByte(DELETE_ACTION);
+            // we write the action first
+            out.writeByte(action);
 
+            // writing the length of both key and value (for delete, it is just a zero)
             out.writeInt(keyData.length);
+            out.writeInt(valueData.length);
+            out.writeInt((int) crc.getValue());
+
+            // forget everything til now
+            crc.reset();
+
+            // writing the data itself of both key and value (for delete, we write key only)
             out.write(keyData);
+            out.write(valueData);
 
             out.writeInt((int) crc.getValue());
+
+            out.flush();
+            fos.getFD().sync();
+
             return true;
         } catch (IOException ex) {
-            System.out.println("Something went wrong while saving the value in the file!");
+            if (before >= 0) {
+                try (FileChannel channel = FileChannel.open(Path.of(filePath), WRITE)) {
+                    channel.truncate(before);
+                } catch (IOException e) {
+                    return false;
+                }
+            }
+
             return false;
+        }
+    }
+
+    /**
+     * Check if we allow those actions or not
+     */
+    private void checkAction(byte action) {
+        if (action != DELETE_ACTION && action != WRITE_ACTION) {
+            throw new DbException("Not supported actions!");
         }
     }
 

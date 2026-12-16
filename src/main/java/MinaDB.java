@@ -33,7 +33,7 @@ public class MinaDB {
         }
 
         log = new Log(filePath);
-        inMemory = log.readFromFile();
+        inMemory = log.readAll();
     }
 
     public String getValue(String key) {
@@ -71,9 +71,9 @@ public class MinaDB {
                     System.out.println("Nothing to show!");
                 }
             }
-            case "open" -> {
-
-            }
+//            case "open" -> {
+//            Imma postpone this shit
+//            }
             case "delete" -> {
                 if (args.length < 2) {
                     System.out.println("Please provide a key you wanna delete!");
@@ -83,9 +83,9 @@ public class MinaDB {
                 db.delete(args[1]);
                 System.out.println("It got deleted from the db!");
             }
-            case "close" -> {
-
-            }
+//            case "close" -> {
+//            Imma postpone this one as well
+//            }
             default -> {
                 System.out.println("This arguement does not exist!");
             }
