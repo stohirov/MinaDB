@@ -36,14 +36,6 @@ public class MinaDB {
         inMemory = log.readFromFile();
     }
 
-    public Log getLog() {
-        return log;
-    }
-
-    public Map<String, String> getInMemory() {
-        return inMemory;
-    }
-
     public String getValue(String key) {
         return inMemory.get(key);
     }
@@ -83,7 +75,13 @@ public class MinaDB {
 
             }
             case "delete" -> {
+                if (args.length < 2) {
+                    System.out.println("Please provide a key you wanna delete!");
+                    return;
+                }
 
+                db.delete(args[1]);
+                System.out.println("It got deleted from the db!");
             }
             case "close" -> {
 
@@ -92,6 +90,11 @@ public class MinaDB {
                 System.out.println("This arguement does not exist!");
             }
         }
+    }
+
+    private void delete(String key) {
+        boolean deleted = log.deleteFromFile(key);
+        if (deleted) inMemory.remove(key);
     }
 
     private void put(String key, String value) {

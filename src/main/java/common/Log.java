@@ -4,6 +4,7 @@ import java.io.*;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
@@ -11,6 +12,9 @@ import java.util.Map;
 import static java.nio.file.StandardOpenOption.*;
 
 public class Log {
+    private static final byte DELETE_ACTION = 1;
+    private static final byte WRITE_ACTION = 2;
+
     private final String filePath;
 
     public Log(String filePath) {
@@ -27,6 +31,15 @@ public class Log {
             long left = size - pos;
 
             while (pos < size) {
+                if (left < 1) break;
+                byte action = in.readByte();
+                // check if file was touched or not
+                if (action != DELETE_ACTION && action != WRITE_ACTION) {
+                    throw new DbException("File is corrupted!");
+                }
+
+                left -= 1;
+
                 if (left < 4) break;
                 int keyLength = in.readInt();
                 left -= 4;
@@ -35,6 +48,12 @@ public class Log {
                 byte[] keyData = new byte[keyLength];
                 in.readFully(keyData);
                 left -= keyLength;
+
+                if (action == DELETE_ACTION) {
+                    res.remove(new String(keyData, StandardCharsets.UTF_8));
+                    pos += 1 + 4 + keyLength;
+                    continue;
+                }
 
                 if (left < 4) break;
                 int valueLength = in.readInt();
@@ -45,18 +64,23 @@ public class Log {
                 in.readFully(valueData);
                 left -= valueLength;
 
-                res.put(new String(keyData, StandardCharsets.UTF_8),
-                        new String(valueData, StandardCharsets.UTF_8));
+                String key = new String(keyData, StandardCharsets.UTF_8);
+                String value = new String(valueData, StandardCharsets.UTF_8);
 
-                pos += 4 + valueLength + 4 + keyLength;
+                res.put(key, value);
+
+                pos += 1 + 4 + valueLength + 4 + keyLength;
             }
 
-            try (FileChannel ch = FileChannel.open(Path.of(filePath), WRITE)) {
-                ch.truncate(pos);
+            if (pos < size) {
+                try (FileChannel ch = FileChannel.open(Path.of(filePath), WRITE)) {
+                    ch.truncate(pos);
+                }
             }
-
-        } catch (IOException ex) {
+        } catch (NoSuchFileException ex) {
             return new HashMap<>();
+        } catch (IOException ex) {
+            throw new DbException("Can't read the db file!");
         }
 
         return res;
@@ -69,6 +93,8 @@ public class Log {
                 new BufferedOutputStream(Files.newOutputStream(file, CREATE, APPEND)))) {
             byte[] keyData = key.getBytes(StandardCharsets.UTF_8);
             byte[] valueData = value.getBytes(StandardCharsets.UTF_8);
+
+            out.writeByte(WRITE_ACTION);
 
             out.writeInt(keyData.length);
             out.write(keyData);
@@ -83,7 +109,20 @@ public class Log {
     }
 
     public boolean deleteFromFile(String key) {
-        return true;
+        Path file = Path.of(filePath);
+        try (DataOutputStream out = new DataOutputStream(
+                new BufferedOutputStream(Files.newOutputStream(file, CREATE, APPEND)))) {
+            byte[] keyData = key.getBytes(StandardCharsets.UTF_8);
+
+            out.writeByte(DELETE_ACTION);
+
+            out.writeInt(keyData.length);
+            out.write(keyData);
+            return true;
+        } catch (IOException ex) {
+            System.out.println("Something went wrong while saving the value in the file!");
+            return false;
+        }
     }
 
 }
