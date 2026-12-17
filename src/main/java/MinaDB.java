@@ -3,6 +3,7 @@ import common.Log;
 
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Just a db class for now
@@ -23,7 +24,7 @@ public class MinaDB {
     /**
      * Just a map to store things inMemory db
      */
-    private Map<String, String> inMemory;
+    private Map<String, Long> inMemory;
 
     public MinaDB() {
         filePath = System.getenv("DB_FILE_PATH");
@@ -37,7 +38,7 @@ public class MinaDB {
     }
 
     public String getValue(String key) {
-        return inMemory.get(key);
+        return log.readAt(inMemory.get(key));
     }
 
     static void main(String[] args) throws DbException {
@@ -65,8 +66,11 @@ public class MinaDB {
                     return;
                 }
 
-                if (db.getValue(args[1]) != null) {
-                    System.out.println("Your data: " + db.inMemory.get(args[1]));
+                Long pos = db.inMemory.get(args[1]);
+                String value = pos == null ? null : db.log.readAt(pos);
+
+                if (!Objects.equals(value, null)) {
+                    System.out.println("Your data: " + value);
                 } else {
                     System.out.println("Nothing to show!");
                 }
@@ -84,8 +88,11 @@ public class MinaDB {
                 System.out.println("It got deleted from the db!");
             }
             case "compact" -> {
-                boolean compact = db.log.compact(db.inMemory);
-                if (compact) System.out.println("File has been compacted!");
+                Map<String, Long> compacted = db.log.compact(db.inMemory);
+                if (!compacted.isEmpty()) {
+                    db.inMemory = compacted;
+                    System.out.println("File has been compacted!");
+                }
             }
 //            case "close" -> {
 //            Imma postpone this one as well
@@ -97,12 +104,12 @@ public class MinaDB {
     }
 
     private void delete(String key) {
-        boolean deleted = log.deleteFromFile(key);
-        if (deleted) inMemory.remove(key);
+        long pos = log.deleteFromFile(key);
+        if (pos >= 0) inMemory.remove(key);
     }
 
     private void put(String key, String value) {
-        boolean writeToFile = log.writeToFile(key, value);
-        if (writeToFile) inMemory.put(key, value);
+        long pos = log.writeToFile(key, value);
+        if (pos >= 0) inMemory.put(key, pos);
     }
 }

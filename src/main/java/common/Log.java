@@ -1,6 +1,7 @@
 package common;
 
 import java.io.*;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -32,8 +33,8 @@ public class Log {
     /**
      * Method for reading all of the data from file for inMemory db
      */
-    public Map<String, String> readAll() {
-        Map<String, String> map = new HashMap<>();
+    public Map<String, Long> readAll() {
+        Map<String, Long> map = new HashMap<>();
         CRC32 crc = new CRC32();
         try (var fis = Files.newInputStream(mainFilePath);
             CheckedInputStream cis = new CheckedInputStream(new BufferedInputStream(fis), crc);
@@ -74,7 +75,7 @@ public class Log {
 
                 String key = new String(keyData, StandardCharsets.UTF_8);
                 if (action == WRITE_ACTION) {
-                    map.put(key, new String(valueData, StandardCharsets.UTF_8));
+                    map.put(key, pos);
                 } else {
                     map.remove(key);
                 }
@@ -96,10 +97,47 @@ public class Log {
         return map;
     }
 
+    public String readAt(long pos) {
+        CRC32 crc = new CRC32();
+        try (FileChannel channel = FileChannel.open(mainFilePath)) {
+            // we gonna read the lengths first
+            ByteBuffer header = readFully(channel, pos, 13);
+            byte action = header.get();
+            checkAction(action);
+            if (action != WRITE_ACTION) throw new DbException("Wrong position!");
+
+            int keyLength = header.getInt();
+            int valueLength = header.getInt();
+            int savedA = header.getInt();
+
+            crc.update(header.array(), 0, 9);
+
+            if ((int) crc.getValue() != savedA) throw new DbException("Data is corrupted!");
+
+            crc.reset();
+            // read data
+            ByteBuffer data = readFully(channel, pos + 13, keyLength + valueLength + 4);
+            crc.update(data.array(), 0, keyLength + valueLength);
+
+            byte[] keyData = new byte[keyLength];
+            byte[] valueData = new byte[valueLength];
+
+            data.get(keyData);
+            data.get(valueData);
+            int savedB = data.getInt();
+
+            if ((int) crc.getValue() != savedB) throw new DbException("Data is corrupted!");
+
+            return new String(valueData, StandardCharsets.UTF_8);
+        } catch (IOException ex) {
+            throw new DbException("Something went wrong while reading the value at that position!");
+        }
+    }
+
     /**
      * Just a public method for writing. calls internal private method
      */
-    public boolean writeToFile(String key, String value) {
+    public long writeToFile(String key, String value) {
         if (Objects.isNull(key)) throw new UnsupportedOperationException("Please provide a key!");
         if (Objects.isNull(value)) throw new UnsupportedOperationException("Please provide a value!");
         return append(key, value, WRITE_ACTION);
@@ -109,16 +147,26 @@ public class Log {
      * Just a public method for deleting something. uses the same method
      * as write public method
      */
-    public boolean deleteFromFile(String key) {
+    public long deleteFromFile(String key) {
         if (Objects.isNull(key)) throw new UnsupportedOperationException("Please provide a key!");
         return append(key, null, DELETE_ACTION);
+    }
+
+    private ByteBuffer readFully(FileChannel ch, long pos, int size) throws IOException {
+        ByteBuffer buf = ByteBuffer.allocate(size);
+        while (buf.hasRemaining()) {
+            int n = ch.read(buf, pos + buf.position());
+            if (n < 0) throw new EOFException();
+        }
+
+        return buf.flip();
     }
 
     /**
      * Main writer for both writing and deleting actions.
      * New format: [action][keyLength][valueLength][crc1] [keyData][valueData][crc2]
      */
-    private boolean append(String key, String value, byte action) {
+    private long append(String key, String value, byte action) {
         checkAction(action);
         long before = -1;
         CRC32 crc = new CRC32();
@@ -135,17 +183,16 @@ public class Log {
             out.flush();
             fos.getFD().sync();
 
-            return true;
+            return before;
         } catch (IOException ex) {
             if (before >= 0) {
                 try (FileChannel channel = FileChannel.open(mainFilePath, WRITE)) {
                     channel.truncate(before);
                 } catch (IOException e) {
-                    return false;
+                    throw new DbException("Something went wrong while truncating the file!");
                 }
             }
-
-            return false;
+            throw new DbException("Something went wrong while writing to the file!");
         }
     }
 
@@ -171,7 +218,7 @@ public class Log {
         out.writeInt((int) crc.getValue());
     }
 
-    public boolean compact(Map<String, String> currentData) {
+    public Map<String, Long> compact(Map<String, Long> currentData) {
         CRC32 crc = new CRC32();
         try (FileOutputStream fos = new FileOutputStream(tmpFilePath.toString());
              CheckedOutputStream cos = new CheckedOutputStream(new BufferedOutputStream(fos), crc);
@@ -179,28 +226,35 @@ public class Log {
 
             for (String key: currentData.keySet()) {
                 writeRecord(out, crc, key.getBytes(StandardCharsets.UTF_8),
-                        currentData.get(key).getBytes(StandardCharsets.UTF_8), WRITE_ACTION);
+                        readAt(currentData.get(key)).getBytes(StandardCharsets.UTF_8), WRITE_ACTION);
             }
 
             out.flush();
             fos.getFD().sync();
-
-            if (!new Log(tmpFilePath.toString()).readAll().equals(currentData)) {
-                throw new DbException("Compaction failed!");
-            }
-
-            try {
-                Files.move(tmpFilePath, mainFilePath, StandardCopyOption.ATOMIC_MOVE);
-            } catch (IOException ex) {
-                System.out.println("Something went wrong while compaction!");
-                return false;
-            }
-
-            return true;
         } catch (IOException ex) {
-            System.out.println("Something went wrong while compacting!");
-            return false;
+            throw new DbException("Something went wrong while compacting!");
         }
+
+        Log tmp = new Log(tmpFilePath.toString());
+        Map<String, Long> fresh = tmp.readAll();
+
+        if (!fresh.keySet().equals(currentData.keySet())) {
+            throw new DbException("Compaction failed!");
+        }
+
+        for (String key: fresh.keySet()) {
+            String newValue = tmp.readAt(fresh.get(key));
+            String oldValue = readAt(currentData.get(key));
+            if (!newValue.equals(oldValue)) throw new DbException("Compaction failed!");
+        }
+
+        try {
+            Files.move(tmpFilePath, mainFilePath, StandardCopyOption.ATOMIC_MOVE);
+        } catch (IOException ex) {
+            throw new DbException("Something went wrong while compaction!");
+        }
+
+        return fresh;
     }
 
     /**
