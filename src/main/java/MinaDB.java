@@ -38,7 +38,8 @@ public class MinaDB {
     }
 
     public String getValue(String key) {
-        return log.readAt(inMemory.get(key));
+        Long pos = inMemory.get(key);
+        return pos == null ? null : log.readAt(pos);
     }
 
     static void main(String[] args) throws DbException {
@@ -66,8 +67,7 @@ public class MinaDB {
                     return;
                 }
 
-                Long pos = db.inMemory.get(args[1]);
-                String value = pos == null ? null : db.log.readAt(pos);
+                String value = db.getValue(args[1]);
 
                 if (!Objects.equals(value, null)) {
                     System.out.println("Your data: " + value);
@@ -88,11 +88,8 @@ public class MinaDB {
                 System.out.println("It got deleted from the db!");
             }
             case "compact" -> {
-                Map<String, Long> compacted = db.log.compact(db.inMemory);
-                if (!compacted.isEmpty()) {
-                    db.inMemory = compacted;
-                    System.out.println("File has been compacted!");
-                }
+                db.inMemory = db.log.compact(db.inMemory);
+                System.out.println("File has been compacted!");
             }
 //            case "close" -> {
 //            Imma postpone this one as well
@@ -104,6 +101,10 @@ public class MinaDB {
     }
 
     private void delete(String key) {
+        if (!inMemory.containsKey(key)) {
+            System.out.println("Value with this key doesn't exist!");
+            return;
+        }
         long pos = log.deleteFromFile(key);
         if (pos >= 0) inMemory.remove(key);
     }
