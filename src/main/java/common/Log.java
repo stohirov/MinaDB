@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -19,10 +20,13 @@ public class Log {
     private static final byte DELETE_ACTION = 1;
     private static final byte WRITE_ACTION = 2;
 
-    private final String filePath;
+    private final Path mainFilePath;
+    private final Path tmpFilePath;
 
     public Log(String filePath) {
-        this.filePath = filePath;
+        this.mainFilePath = Path.of(filePath);
+        this.tmpFilePath = Path.of(filePath + ".tmp");
+        deleteTmpIfExists();
     }
 
     /**
@@ -31,11 +35,10 @@ public class Log {
     public Map<String, String> readAll() {
         Map<String, String> map = new HashMap<>();
         CRC32 crc = new CRC32();
-        Path path = Path.of(filePath);
-        try (var fis = Files.newInputStream(path);
+        try (var fis = Files.newInputStream(mainFilePath);
             CheckedInputStream cis = new CheckedInputStream(new BufferedInputStream(fis), crc);
             DataInputStream in = new DataInputStream(cis)) {
-            long size = Files.size(path);
+            long size = Files.size(mainFilePath);
             long pos = 0;
 
             while (pos < size) {
@@ -80,7 +83,7 @@ public class Log {
             }
 
             if (pos < size) {
-                try (FileChannel channel = FileChannel.open(path, WRITE)) {
+                try (FileChannel channel = FileChannel.open(mainFilePath, WRITE)) {
                     channel.truncate(pos);
                 }
             }
@@ -119,7 +122,7 @@ public class Log {
         checkAction(action);
         long before = -1;
         CRC32 crc = new CRC32();
-        try (FileOutputStream fos = new FileOutputStream(filePath, true);
+        try (FileOutputStream fos = new FileOutputStream(mainFilePath.toString(), true);
             CheckedOutputStream cos = new CheckedOutputStream(new BufferedOutputStream(fos), crc);
             DataOutputStream out = new DataOutputStream(cos)) {
 
@@ -128,36 +131,74 @@ public class Log {
             byte[] keyData = key.getBytes(StandardCharsets.UTF_8);
             byte[] valueData = action == DELETE_ACTION ? new byte[0] : value.getBytes(StandardCharsets.UTF_8);
 
-            // we write the action first
-            out.writeByte(action);
-
-            // writing the length of both key and value (for delete, it is just a zero)
-            out.writeInt(keyData.length);
-            out.writeInt(valueData.length);
-            out.writeInt((int) crc.getValue());
-
-            // forget everything til now
-            crc.reset();
-
-            // writing the data itself of both key and value (for delete, we write key only)
-            out.write(keyData);
-            out.write(valueData);
-
-            out.writeInt((int) crc.getValue());
-
+            writeRecord(out, crc, keyData, valueData, action);
             out.flush();
             fos.getFD().sync();
 
             return true;
         } catch (IOException ex) {
             if (before >= 0) {
-                try (FileChannel channel = FileChannel.open(Path.of(filePath), WRITE)) {
+                try (FileChannel channel = FileChannel.open(mainFilePath, WRITE)) {
                     channel.truncate(before);
                 } catch (IOException e) {
                     return false;
                 }
             }
 
+            return false;
+        }
+    }
+
+    private void writeRecord(DataOutputStream out, CRC32 crc, byte[] key,
+                             byte[] value, byte action) throws IOException {
+        crc.reset();
+
+        // we write the action first
+        out.writeByte(action);
+
+        // writing the length of both key and value (for delete, it is just a zero)
+        out.writeInt(key.length);
+        out.writeInt(value.length);
+        out.writeInt((int) crc.getValue());
+
+        // forget everything til now
+        crc.reset();
+
+        // writing the data itself of both key and value (for delete, we write key only)
+        out.write(key);
+        out.write(value);
+
+        out.writeInt((int) crc.getValue());
+    }
+
+    public boolean compact(Map<String, String> currentData) {
+        CRC32 crc = new CRC32();
+        try (FileOutputStream fos = new FileOutputStream(tmpFilePath.toString());
+             CheckedOutputStream cos = new CheckedOutputStream(new BufferedOutputStream(fos), crc);
+             DataOutputStream out = new DataOutputStream(cos)) {
+
+            for (String key: currentData.keySet()) {
+                writeRecord(out, crc, key.getBytes(StandardCharsets.UTF_8),
+                        currentData.get(key).getBytes(StandardCharsets.UTF_8), WRITE_ACTION);
+            }
+
+            out.flush();
+            fos.getFD().sync();
+
+            if (!new Log(tmpFilePath.toString()).readAll().equals(currentData)) {
+                throw new DbException("Compaction failed!");
+            }
+
+            try {
+                Files.move(tmpFilePath, mainFilePath, StandardCopyOption.ATOMIC_MOVE);
+            } catch (IOException ex) {
+                System.out.println("Something went wrong while compaction!");
+                return false;
+            }
+
+            return true;
+        } catch (IOException ex) {
+            System.out.println("Something went wrong while compacting!");
             return false;
         }
     }
@@ -171,4 +212,10 @@ public class Log {
         }
     }
 
+    private void deleteTmpIfExists() {
+        try {
+            Files.deleteIfExists(tmpFilePath);
+        } catch (IOException _) {
+        }
+    }
 }

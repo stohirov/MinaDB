@@ -83,6 +83,10 @@ public class MinaDB {
                 db.delete(args[1]);
                 System.out.println("It got deleted from the db!");
             }
+            case "compact" -> {
+                boolean compact = db.log.compact(db.inMemory);
+                if (compact) System.out.println("File has been compacted!");
+            }
 //            case "close" -> {
 //            Imma postpone this one as well
 //            }
