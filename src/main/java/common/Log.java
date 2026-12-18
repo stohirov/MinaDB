@@ -5,29 +5,34 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.zip.CRC32;
-import java.util.zip.CheckedInputStream;
-import java.util.zip.CheckedOutputStream;
 
-import static java.nio.file.StandardOpenOption.WRITE;
+import static java.nio.file.StandardOpenOption.*;
 
-public class Log {
+public class Log implements AutoCloseable{
     private static final byte DELETE_ACTION = 1;
     private static final byte WRITE_ACTION = 2;
 
     private final Path mainFilePath;
     private final Path tmpFilePath;
 
+    private FileChannel channel;
+
     public Log(String filePath) {
         this.mainFilePath = Path.of(filePath);
         this.tmpFilePath = Path.of(filePath + ".tmp");
         deleteTmpIfExists();
+
+        try {
+            this.channel = FileChannel.open(mainFilePath, CREATE, READ, WRITE);
+        } catch (IOException ex) {
+            throw new DbException("Could not open the file!");
+        }
     }
 
     /**
@@ -35,62 +40,27 @@ public class Log {
      */
     public Map<String, Long> readAll() {
         Map<String, Long> map = new HashMap<>();
-        CRC32 crc = new CRC32();
-        try (var fis = Files.newInputStream(mainFilePath);
-            CheckedInputStream cis = new CheckedInputStream(new BufferedInputStream(fis), crc);
-            DataInputStream in = new DataInputStream(cis)) {
+        try {
             long size = Files.size(mainFilePath);
             long pos = 0;
 
             while (pos < size) {
-                long left = size - pos;
+                Record record = readRecord(pos);
 
-                crc.reset();
-
-                if (left < 13) break;
-
-                byte action = in.readByte();
-                checkAction(action);
-
-                int keyLength = in.readInt();
-                int valueLength = in.readInt();
-
-                int actualA = (int) crc.getValue();
-                int savedA = in.readInt();
-                if (actualA != savedA) throw new DbException("Data is corrupted!");
-                left -= 13;
-
-                crc.reset();
-
-                if ((long) keyLength + valueLength + 4 > left) break;
-                byte[] keyData = new byte[keyLength];
-                byte[] valueData = new byte[valueLength];
-
-                in.readFully(keyData);
-                in.readFully(valueData);
-
-                int actualB = (int) crc.getValue();
-                int savedB = in.readInt();
-                if (actualB != savedB) throw new DbException("Data is corrupted!");
-
-                String key = new String(keyData, StandardCharsets.UTF_8);
-                if (action == WRITE_ACTION) {
-                    map.put(key, pos);
+                if (record == null) break;
+                if (record.action() == WRITE_ACTION) {
+                    map.put(record.key(), pos);
                 } else {
-                    map.remove(key);
+                    map.remove(record.key());
                 }
 
-                pos += 1 + 4 + 4 + 4 + keyLength + valueLength + 4;
+                pos += record.size();
             }
 
             if (pos < size) {
-                try (FileChannel channel = FileChannel.open(mainFilePath, WRITE)) {
-                    channel.truncate(pos);
-                }
+                channel.truncate(pos);
             }
-        } catch (NoSuchFileException ex) {
-            return new HashMap<>();
-        } catch (IOException ex) {
+        }  catch (IOException ex) {
             throw new DbException("Can't read the db file!");
         }
 
@@ -98,40 +68,9 @@ public class Log {
     }
 
     public String readAt(long pos) {
-        CRC32 crc = new CRC32();
-        try (FileChannel channel = FileChannel.open(mainFilePath)) {
-            // we gonna read the lengths first
-            ByteBuffer header = readFully(channel, pos, 13);
-            byte action = header.get();
-            checkAction(action);
-            if (action != WRITE_ACTION) throw new DbException("Wrong position!");
-
-            int keyLength = header.getInt();
-            int valueLength = header.getInt();
-            int savedA = header.getInt();
-
-            crc.update(header.array(), 0, 9);
-
-            if ((int) crc.getValue() != savedA) throw new DbException("Data is corrupted!");
-
-            crc.reset();
-            // read data
-            ByteBuffer data = readFully(channel, pos + 13, keyLength + valueLength + 4);
-            crc.update(data.array(), 0, keyLength + valueLength);
-
-            byte[] keyData = new byte[keyLength];
-            byte[] valueData = new byte[valueLength];
-
-            data.get(keyData);
-            data.get(valueData);
-            int savedB = data.getInt();
-
-            if ((int) crc.getValue() != savedB) throw new DbException("Data is corrupted!");
-
-            return new String(valueData, StandardCharsets.UTF_8);
-        } catch (IOException ex) {
-            throw new DbException("Something went wrong while reading the value at that position!");
-        }
+        Record record = readRecord(pos);
+        if (record == null || record.action() != WRITE_ACTION) throw new DbException("Wrong position!");
+        return new String(record.value(), StandardCharsets.UTF_8);
     }
 
     /**
@@ -152,14 +91,38 @@ public class Log {
         return append(key, null, DELETE_ACTION);
     }
 
-    private ByteBuffer readFully(FileChannel ch, long pos, int size) throws IOException {
-        ByteBuffer buf = ByteBuffer.allocate(size);
-        while (buf.hasRemaining()) {
-            int n = ch.read(buf, pos + buf.position());
-            if (n < 0) throw new EOFException();
+    public Map<String, Long> compact(Map<String, Long> currentData) {
+        Map<String, Long> fresh;
+        try (Log tmp = new Log(tmpFilePath.toString())) {
+            for (String key: currentData.keySet()) {
+                tmp.writeRecord(key.getBytes(StandardCharsets.UTF_8),
+                        readAt(currentData.get(key)).getBytes(StandardCharsets.UTF_8), WRITE_ACTION);
+            }
+
+            fresh = tmp.readAll();
+
+            if (!fresh.keySet().equals(currentData.keySet())) {
+                throw new DbException("Compaction failed!");
+            }
+
+            for (String key: fresh.keySet()) {
+                String newValue = tmp.readAt(fresh.get(key));
+                String oldValue = readAt(currentData.get(key));
+                if (!newValue.equals(oldValue)) throw new DbException("Compaction failed!");
+            }
+        } catch (Exception ex) {
+            throw new DbException("Something went wrong while compacting!");
         }
 
-        return buf.flip();
+        try {
+            channel.close();
+            Files.move(tmpFilePath, mainFilePath, StandardCopyOption.ATOMIC_MOVE);
+            channel = FileChannel.open(mainFilePath, READ, WRITE);
+        } catch (IOException ex) {
+            throw new DbException("Something went wrong while compaction!");
+        }
+
+        return fresh;
     }
 
     /**
@@ -169,24 +132,18 @@ public class Log {
     private long append(String key, String value, byte action) {
         checkAction(action);
         long before = -1;
-        CRC32 crc = new CRC32();
-        try (FileOutputStream fos = new FileOutputStream(mainFilePath.toString(), true);
-            CheckedOutputStream cos = new CheckedOutputStream(new BufferedOutputStream(fos), crc);
-            DataOutputStream out = new DataOutputStream(cos)) {
-
-            before = fos.getChannel().size();
+        try  {
+            before = channel.size();
 
             byte[] keyData = key.getBytes(StandardCharsets.UTF_8);
             byte[] valueData = action == DELETE_ACTION ? new byte[0] : value.getBytes(StandardCharsets.UTF_8);
 
-            writeRecord(out, crc, keyData, valueData, action);
-            out.flush();
-            fos.getFD().sync();
+            writeRecord(keyData, valueData, action);
 
             return before;
         } catch (IOException ex) {
             if (before >= 0) {
-                try (FileChannel channel = FileChannel.open(mainFilePath, WRITE)) {
+                try {
                     channel.truncate(before);
                 } catch (IOException e) {
                     throw new DbException("Something went wrong while truncating the file!");
@@ -196,65 +153,83 @@ public class Log {
         }
     }
 
-    private void writeRecord(DataOutputStream out, CRC32 crc, byte[] key,
-                             byte[] value, byte action) throws IOException {
-        crc.reset();
+    private Record readRecord(long pos) {
+        try {
+            long left = channel.size() - pos;
+            if (left < 13) return null;
+            CRC32 crc = new CRC32();
+            ByteBuffer header = readFully(pos, 13);
 
-        // we write the action first
-        out.writeByte(action);
+            byte action = header.get();
+            checkAction(action);
 
-        // writing the length of both key and value (for delete, it is just a zero)
-        out.writeInt(key.length);
-        out.writeInt(value.length);
-        out.writeInt((int) crc.getValue());
+            int keyLength = header.getInt();
+            int valueLength = header.getInt();
+            int savedA = header.getInt();
+            crc.update(header.array(), 0, 9);
+            if ((int) crc.getValue() != savedA) throw new DbException("Data is corrupted!");
+            left -= 13;
+            pos += 13;
 
-        // forget everything til now
-        crc.reset();
+            crc.reset();
 
-        // writing the data itself of both key and value (for delete, we write key only)
-        out.write(key);
-        out.write(value);
+            int dataSize = keyLength + valueLength + 4;
+            if (dataSize > left) return null;
+            ByteBuffer data = readFully(pos, dataSize);
+            byte[] keyData = new byte[keyLength];
+            byte[] valueData = new byte[valueLength];
 
-        out.writeInt((int) crc.getValue());
+            data.get(keyData, 0, keyLength);
+            data.get(valueData);
+            crc.update(data.array(), 0, keyLength + valueLength);
+
+            int savedB = data.getInt();
+            if ((int) crc.getValue() != savedB) throw new DbException("Data is corrupted!");
+
+            return new Record(action, new String(keyData, StandardCharsets.UTF_8),
+                    valueData, 13 + keyLength + valueLength + 4);
+        } catch (IOException ex) {
+            throw new DbException("Something went wrong!");
+        }
     }
 
-    public Map<String, Long> compact(Map<String, Long> currentData) {
+    private void writeRecord(byte[] key, byte[] value, byte action) throws IOException {
+        int keyLength = key.length;
+        int valueLength = value.length;
+        ByteBuffer buf = ByteBuffer.allocate(17 + keyLength + valueLength);
+        buf.put(action).putInt(keyLength).putInt(valueLength);
+
         CRC32 crc = new CRC32();
-        try (FileOutputStream fos = new FileOutputStream(tmpFilePath.toString());
-             CheckedOutputStream cos = new CheckedOutputStream(new BufferedOutputStream(fos), crc);
-             DataOutputStream out = new DataOutputStream(cos)) {
+        crc.update(buf.array(), 0, 9);
+        int checkA = (int) crc.getValue();
+        buf.putInt(checkA);
+        crc.reset();
 
-            for (String key: currentData.keySet()) {
-                writeRecord(out, crc, key.getBytes(StandardCharsets.UTF_8),
-                        readAt(currentData.get(key)).getBytes(StandardCharsets.UTF_8), WRITE_ACTION);
+        buf.put(key);
+        buf.put(value);
+        crc.update(key);
+        crc.update(value);
+        int checkB = (int) crc.getValue();
+        buf.putInt(checkB);
+
+        buf.flip();
+        long pos = channel.size();
+        while (buf.hasRemaining()) pos += channel.write(buf, pos);
+        channel.force(true);
+    }
+
+    private ByteBuffer readFully(long pos, int size){
+        ByteBuffer buf = ByteBuffer.allocate(size);
+        while (buf.hasRemaining()) {
+            try {
+                int n = channel.read(buf, pos + buf.position());
+                if (n < 0) throw new EOFException();
+            } catch (IOException ex) {
+                throw new DbException("Something went wrong while reading!");
             }
-
-            out.flush();
-            fos.getFD().sync();
-        } catch (IOException ex) {
-            throw new DbException("Something went wrong while compacting!");
         }
 
-        Log tmp = new Log(tmpFilePath.toString());
-        Map<String, Long> fresh = tmp.readAll();
-
-        if (!fresh.keySet().equals(currentData.keySet())) {
-            throw new DbException("Compaction failed!");
-        }
-
-        for (String key: fresh.keySet()) {
-            String newValue = tmp.readAt(fresh.get(key));
-            String oldValue = readAt(currentData.get(key));
-            if (!newValue.equals(oldValue)) throw new DbException("Compaction failed!");
-        }
-
-        try {
-            Files.move(tmpFilePath, mainFilePath, StandardCopyOption.ATOMIC_MOVE);
-        } catch (IOException ex) {
-            throw new DbException("Something went wrong while compaction!");
-        }
-
-        return fresh;
+        return buf.flip();
     }
 
     /**
@@ -271,5 +246,10 @@ public class Log {
             Files.deleteIfExists(tmpFilePath);
         } catch (IOException _) {
         }
+    }
+
+    @Override
+    public void close() throws IOException {
+        channel.close();
     }
 }
