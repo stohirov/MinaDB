@@ -1,5 +1,6 @@
 package common;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -40,7 +41,9 @@ class LogTest {
     private static final int CRC_SIZE = 4;
 
     private static final String WRITE_FAILED = "Something went wrong while writing to the file!";
-    private static final String READ_AT_FAILED = "Something went wrong while reading the value at that position!";
+    private static final String OPEN_FAILED = "Could not open the file!";
+    private static final String COMPACT_FAILED = "Something went wrong while compacting!";
+    private static final String WRONG_POSITION = "Wrong position!";
 
     @TempDir
     Path dir;
@@ -56,17 +59,28 @@ class LogTest {
         log = new Log(file.toString());
     }
 
+    @AfterEach
+    void tearDown() throws IOException {
+        log.close();
+    }
+
     @Nested
     @DisplayName("constructor")
     class Constructor {
 
         @Test
+        void createsEmptyFile() throws IOException {
+            assertTrue(Files.exists(file));
+            assertEquals(0, Files.size(file));
+        }
+
+        @Test
         void deletesLeftoverCompactionFile() throws IOException {
             Files.write(tmpFile, record(WRITE_ACTION, "half", "done"));
 
-            new Log(file.toString());
-
-            assertFalse(Files.exists(tmpFile));
+            try (Log _ = new Log(file.toString())) {
+                assertFalse(Files.exists(tmpFile));
+            }
         }
 
         @Test
@@ -74,9 +88,26 @@ class LogTest {
             log.writeToFile("a", "1");
             byte[] before = Files.readAllBytes(file);
 
-            new Log(file.toString());
+            try (Log _ = new Log(file.toString())) {
+                assertArrayEquals(before, Files.readAllBytes(file));
+            }
+        }
 
-            assertArrayEquals(before, Files.readAllBytes(file));
+        @Test
+        void throwsWhenPathIsADirectory() {
+            var ex = assertThrows(DbException.class, () -> new Log(dir.toString()));
+
+            assertEquals(OPEN_FAILED, ex.getMessage());
+        }
+
+        @Test
+        void throwsWhenParentDirectoryIsMissing() {
+            Path orphan = dir.resolve("missing").resolve("mina.db");
+
+            var ex = assertThrows(DbException.class, () -> new Log(orphan.toString()));
+
+            assertEquals(OPEN_FAILED, ex.getMessage());
+            assertFalse(Files.exists(orphan));
         }
     }
 
@@ -85,11 +116,10 @@ class LogTest {
     class WriteToFile {
 
         @Test
-        void createsFileAndStoresValue() {
+        void storesValue() {
             long pos = log.writeToFile("name", "mina");
 
             assertEquals(0, pos);
-            assertTrue(Files.exists(file));
             assertEquals(Map.of("name", 0L), log.readAll());
             assertEquals("mina", log.readAt(pos));
         }
@@ -139,7 +169,7 @@ class LogTest {
         }
 
         @Test
-        void roundTripsValueLargerThanStreamBuffers() {
+        void roundTripsLargeValue() {
             String value = "x".repeat(1_000_000);
 
             long pos = log.writeToFile("big", value);
@@ -149,39 +179,29 @@ class LogTest {
         }
 
         @Test
-        void rejectsNullKey() {
+        void rejectsNullKey() throws IOException {
             var ex = assertThrows(UnsupportedOperationException.class, () -> log.writeToFile(null, "value"));
 
             assertEquals("Please provide a key!", ex.getMessage());
-            assertFalse(Files.exists(file));
+            assertEquals(0, Files.size(file));
         }
 
         @Test
-        void rejectsNullValue() {
+        void rejectsNullValue() throws IOException {
             var ex = assertThrows(UnsupportedOperationException.class, () -> log.writeToFile("key", null));
 
             assertEquals("Please provide a value!", ex.getMessage());
-            assertFalse(Files.exists(file));
+            assertEquals(0, Files.size(file));
         }
 
         @Test
-        void throwsWhenFileCannotBeOpened() {
-            Log directoryLog = new Log(dir.toString());
+        void throwsWhenLogIsClosed() throws IOException {
+            log.close();
 
-            var ex = assertThrows(DbException.class, () -> directoryLog.writeToFile("key", "value"));
-
-            assertEquals(WRITE_FAILED, ex.getMessage());
-        }
-
-        @Test
-        void throwsWhenParentDirectoryIsMissing() {
-            Path orphan = dir.resolve("missing").resolve("mina.db");
-            Log orphanLog = new Log(orphan.toString());
-
-            var ex = assertThrows(DbException.class, () -> orphanLog.writeToFile("key", "value"));
+            var ex = assertThrows(DbException.class, () -> log.writeToFile("key", "value"));
 
             assertEquals(WRITE_FAILED, ex.getMessage());
-            assertFalse(Files.exists(orphan));
+            assertEquals(0, Files.size(file));
         }
     }
 
@@ -225,20 +245,21 @@ class LogTest {
         }
 
         @Test
-        void rejectsNullKey() {
+        void rejectsNullKey() throws IOException {
             var ex = assertThrows(UnsupportedOperationException.class, () -> log.deleteFromFile(null));
 
             assertEquals("Please provide a key!", ex.getMessage());
-            assertFalse(Files.exists(file));
+            assertEquals(0, Files.size(file));
         }
 
         @Test
-        void throwsWhenFileCannotBeOpened() {
-            Log directoryLog = new Log(dir.toString());
+        void throwsWhenLogIsClosed() throws IOException {
+            log.close();
 
-            var ex = assertThrows(DbException.class, () -> directoryLog.deleteFromFile("key"));
+            var ex = assertThrows(DbException.class, () -> log.deleteFromFile("key"));
 
             assertEquals(WRITE_FAILED, ex.getMessage());
+            assertEquals(0, Files.size(file));
         }
     }
 
@@ -247,15 +268,7 @@ class LogTest {
     class ReadAll {
 
         @Test
-        void returnsEmptyMapWhenFileIsMissing() {
-            assertTrue(log.readAll().isEmpty());
-            assertFalse(Files.exists(file), "reading must not create the file");
-        }
-
-        @Test
-        void returnsEmptyMapWhenFileIsEmpty() throws IOException {
-            Files.createFile(file);
-
+        void returnsEmptyMapWhenFileIsEmpty() {
             assertTrue(log.readAll().isEmpty());
         }
 
@@ -280,12 +293,13 @@ class LogTest {
         }
 
         @Test
-        void readsDataWrittenByAnotherInstance() {
+        void readsDataWrittenByAnotherInstance() throws IOException {
             long pos = log.writeToFile("a", "1");
-            Log other = new Log(file.toString());
 
-            assertEquals(Map.of("a", pos), other.readAll());
-            assertEquals("1", other.readAt(pos));
+            try (Log other = new Log(file.toString())) {
+                assertEquals(Map.of("a", pos), other.readAll());
+                assertEquals("1", other.readAt(pos));
+            }
         }
 
         @Test
@@ -300,11 +314,10 @@ class LogTest {
         }
 
         @Test
-        void throwsWhenFileCannotBeRead() throws IOException {
-            Files.createFile(file); // keeps the directory non-empty
-            Log directoryLog = new Log(dir.toString());
+        void throwsWhenFileWasRemoved() throws IOException {
+            Files.delete(file);
 
-            var ex = assertThrows(DbException.class, directoryLog::readAll);
+            var ex = assertThrows(DbException.class, log::readAll);
 
             assertEquals("Can't read the db file!", ex.getMessage());
         }
@@ -330,7 +343,7 @@ class LogTest {
 
             var ex = assertThrows(DbException.class, () -> log.readAt(tombstone));
 
-            assertEquals("Wrong position!", ex.getMessage());
+            assertEquals(WRONG_POSITION, ex.getMessage());
         }
 
         @Test
@@ -340,7 +353,7 @@ class LogTest {
 
             var ex = assertThrows(DbException.class, () -> log.readAt(end));
 
-            assertEquals(READ_AT_FAILED, ex.getMessage());
+            assertEquals(WRONG_POSITION, ex.getMessage());
         }
 
         @Test
@@ -350,14 +363,14 @@ class LogTest {
 
             var ex = assertThrows(DbException.class, () -> log.readAt(0));
 
-            assertEquals(READ_AT_FAILED, ex.getMessage());
+            assertEquals(WRONG_POSITION, ex.getMessage());
         }
 
         @Test
-        void throwsWhenFileIsMissing() {
+        void throwsWhenFileIsEmpty() {
             var ex = assertThrows(DbException.class, () -> log.readAt(0));
 
-            assertEquals(READ_AT_FAILED, ex.getMessage());
+            assertEquals(WRONG_POSITION, ex.getMessage());
         }
 
         @Test
@@ -459,7 +472,7 @@ class LogTest {
 
             var ex = assertThrows(DbException.class, () -> log.compact(Map.of("a", tombstone)));
 
-            assertEquals("Wrong position!", ex.getMessage());
+            assertEquals(COMPACT_FAILED, ex.getMessage());
             assertArrayEquals(before, Files.readAllBytes(file));
         }
 
@@ -472,7 +485,7 @@ class LogTest {
 
             var ex = assertThrows(DbException.class, () -> log.compact(log.readAll()));
 
-            assertEquals("Something went wrong while compacting!", ex.getMessage());
+            assertEquals(COMPACT_FAILED, ex.getMessage());
             assertArrayEquals(before, Files.readAllBytes(file));
         }
     }

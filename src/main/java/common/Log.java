@@ -92,6 +92,7 @@ public class Log implements AutoCloseable{
     }
 
     public Map<String, Long> compact(Map<String, Long> currentData) {
+        deleteTmpIfExists();
         Map<String, Long> fresh;
         try (Log tmp = new Log(tmpFilePath.toString())) {
             for (String key: currentData.keySet()) {
@@ -173,9 +174,9 @@ public class Log implements AutoCloseable{
 
             crc.reset();
 
-            int dataSize = keyLength + valueLength + 4;
+            long dataSize = keyLength + valueLength + 4;
             if (dataSize > left) return null;
-            ByteBuffer data = readFully(pos, dataSize);
+            ByteBuffer data = readFully(pos, (int) dataSize);
             byte[] keyData = new byte[keyLength];
             byte[] valueData = new byte[valueLength];
 
