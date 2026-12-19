@@ -1,9 +1,11 @@
 import common.DbException;
 import common.Log;
 
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * Just a db class for now
@@ -26,6 +28,10 @@ public class MinaDB {
      */
     private Map<String, Long> inMemory;
 
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+
+    private boolean closed;
+
     public MinaDB() {
         filePath = System.getenv("DB_FILE_PATH");
 
@@ -38,8 +44,14 @@ public class MinaDB {
     }
 
     public String getValue(String key) {
-        Long pos = inMemory.get(key);
-        return pos == null ? null : log.readAt(pos);
+        lock.readLock().lock();
+        try {
+            if (closed) throw new DbException("DB is closed!");
+            Long pos = inMemory.get(key);
+            return pos == null ? null : log.readAt(pos);
+        } finally {
+            lock.readLock().unlock();
+        }
     }
 
     static void main(String[] args) throws DbException {
@@ -84,33 +96,70 @@ public class MinaDB {
                     return;
                 }
 
-                db.delete(args[1]);
-                System.out.println("It got deleted from the db!");
+                boolean delete = db.delete(args[1]);
+                if (delete) System.out.println("It got deleted from the db!");
             }
             case "compact" -> {
-                db.inMemory = db.log.compact(db.inMemory);
+                db.compact();
                 System.out.println("File has been compacted!");
             }
-//            case "close" -> {
-//            Imma postpone this one as well
-//            }
+            case "close" -> {
+                db.close();
+                System.out.println("Channel closed!");
+            }
             default -> {
                 System.out.println("This arguement does not exist!");
             }
         }
     }
 
-    private void delete(String key) {
-        if (!inMemory.containsKey(key)) {
-            System.out.println("Value with this key doesn't exist!");
-            return;
+    public void close() {
+        lock.writeLock().lock();
+        try {
+            if (closed) return;
+            closed = true;
+            log.close();
+        } catch (IOException ex) {
+            throw new DbException("Something went wrong while closing the channel!");
+        } finally {
+            lock.writeLock().unlock();
         }
-        long pos = log.deleteFromFile(key);
-        if (pos >= 0) inMemory.remove(key);
     }
 
-    private void put(String key, String value) {
-        long pos = log.writeToFile(key, value);
-        if (pos >= 0) inMemory.put(key, pos);
+    public void compact() {
+        lock.writeLock().lock();
+        try {
+            if (closed) throw new DbException("DB is closed!");
+            inMemory = log.compact(inMemory);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public boolean delete(String key) {
+        lock.writeLock().lock();
+        try {
+            if (!inMemory.containsKey(key)) {
+                System.out.println("Value with this key doesn't exist!");
+                return false;
+            }
+            if (closed) throw new DbException("DB is closed!");
+            long pos = log.deleteFromFile(key);
+            if (pos >= 0) inMemory.remove(key);
+            return true;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public void put(String key, String value) {
+        lock.writeLock().lock();
+        try {
+            if (closed) throw new DbException("DB is closed!");
+            long pos = log.writeToFile(key, value);
+            if (pos >= 0) inMemory.put(key, pos);
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
 }
