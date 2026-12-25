@@ -3,6 +3,7 @@ package common;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,6 +23,8 @@ public class Log implements AutoCloseable{
     private final Path tmpFilePath;
 
     private FileChannel channel;
+    private FileChannel lockChannel;
+    private FileLock lock;
 
     public Log(String filePath) {
         this.mainFilePath = Path.of(filePath);
@@ -30,6 +33,12 @@ public class Log implements AutoCloseable{
 
         try {
             this.channel = FileChannel.open(mainFilePath, CREATE, READ, WRITE);
+            this.lockChannel = FileChannel.open(Path.of(filePath + ".lock"), CREATE, WRITE);
+            this.lock = lockChannel.tryLock();
+            if (lock == null) {
+                lockChannel.close();
+                throw new DbException("Database is already open in another program!");
+            }
         } catch (IOException ex) {
             throw new DbException("Could not open the file!");
         }
@@ -252,5 +261,7 @@ public class Log implements AutoCloseable{
     @Override
     public void close() throws IOException {
         channel.close();
+        lock.close();
+        lockChannel.close();
     }
 }
